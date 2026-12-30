@@ -288,7 +288,9 @@ object RootAuthorizer {
                 useExecForCommands = true
             }
             
-            return isKernelSu || exitCode == 0
+            // A successful --version invocation only proves that a su implementation responds;
+            // it does not identify KernelSU (Magisk and other su providers may also exit 0).
+            return isKernelSu
         } catch (e: Exception) {
             AppLogger.d(TAG, "检查KernelSU失败: ${e.message}")
             return false
