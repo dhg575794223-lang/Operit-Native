@@ -12,6 +12,9 @@ import com.topjohnwu.superuser.CallbackList
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -294,56 +297,63 @@ class RootShellExecutor(private val context: Context) : ShellExecutor {
     }
     
     /**
+     * 同时排空stdout/stderr，避免其中一个管道写满导致另一个管道读取或waitFor永久阻塞。
+     * 超时后强制终止进程，避免Root命令无限期占用执行线程。
+     */
+    private suspend fun executeSuProcess(
+        process: Process,
+        timeoutSeconds: Long = 120
+    ): ShellExecutor.CommandResult = coroutineScope {
+        val stdoutTask = async(Dispatchers.IO) {
+            process.inputStream.bufferedReader().use { it.readText() }
+        }
+        val stderrTask = async(Dispatchers.IO) {
+            process.errorStream.bufferedReader().use { it.readText() }
+        }
+
+        val exitCode = try {
+            withTimeoutOrNull(TimeUnit.SECONDS.toMillis(timeoutSeconds)) {
+                withContext(Dispatchers.IO) { process.waitFor() }
+            }
+        } catch (e: Exception) {
+            process.destroyForcibly()
+            throw e
+        }
+
+        if (exitCode == null) {
+            process.destroyForcibly()
+            withContext(Dispatchers.IO) { process.waitFor() }
+            val stdout = runCatching { stdoutTask.await() }.getOrDefault("")
+            val stderr = runCatching { stderrTask.await() }.getOrDefault("")
+            return@coroutineScope ShellExecutor.CommandResult(
+                false,
+                stdout.trimEnd(),
+                (stderr.trimEnd() + "\nCommand timed out after ${timeoutSeconds}s").trim(),
+                -1
+            )
+        }
+
+        val stdout = stdoutTask.await().trimEnd()
+        val stderr = stderrTask.await().trimEnd()
+        ShellExecutor.CommandResult(exitCode == 0, stdout, stderr, exitCode)
+    }
+
+    /**
      * 使用exec方式执行Root命令
      * @param command 要执行的命令
      * @return 命令执行结果
      */
-    private suspend fun executeCommandWithExec(command: String): ShellExecutor.CommandResult {
-        return withContext(Dispatchers.IO) {
+    private suspend fun executeCommandWithExec(command: String): ShellExecutor.CommandResult =
+        withContext(Dispatchers.IO) {
             try {
                 AppLogger.d(TAG, "使用exec执行Root命令: $command")
-
-                // 执行su -c命令
                 val process = Runtime.getRuntime().exec(buildSuExecCommand(command))
-                
-                // 读取标准输出
-                val stdoutReader = BufferedReader(InputStreamReader(process.inputStream))
-                val stdout = StringBuilder()
-                var line: String?
-                while (stdoutReader.readLine().also { line = it } != null) {
-                    stdout.append(line).append("\n")
-                }
-                
-                // 读取标准错误
-                val stderrReader = BufferedReader(InputStreamReader(process.errorStream))
-                val stderr = StringBuilder()
-                while (stderrReader.readLine().also { line = it } != null) {
-                    stderr.append(line).append("\n")
-                }
-                
-                // 等待进程完成并获取退出码
-                val exitCode = process.waitFor()
-                
-                val stdoutStr = stdout.toString().trimEnd()
-                val stderrStr = stderr.toString().trimEnd()
-                
-                AppLogger.d(TAG, "exec执行完成，退出码: $exitCode")
-                if (stdoutStr.isNotEmpty()) {
-                    AppLogger.v(TAG, "标准输出: $stdoutStr")
-                }
-                if (stderrStr.isNotEmpty()) {
-                    AppLogger.v(TAG, "标准错误: $stderrStr")
-                }
-                
-                return@withContext ShellExecutor.CommandResult(
-                    exitCode == 0,
-                    stdoutStr,
-                    stderrStr,
-                    exitCode
-                )
+                val result = executeSuProcess(process)
+                AppLogger.d(TAG, "exec执行完成，退出码: ${result.exitCode}")
+                result
             } catch (e: Exception) {
                 AppLogger.e(TAG, "使用exec执行Root命令时出错", e)
-                return@withContext ShellExecutor.CommandResult(
+                ShellExecutor.CommandResult(
                     false,
                     "",
                     context.getString(R.string.root_shell_error, e.message ?: ""),
@@ -351,7 +361,6 @@ class RootShellExecutor(private val context: Context) : ShellExecutor {
                 )
             }
         }
-    }
 
     override suspend fun executeCommand(
         command: String,
@@ -384,39 +393,9 @@ class RootShellExecutor(private val context: Context) : ShellExecutor {
                                 if (useExecMode) {
                                     val fullCmd = "$launcherPath $actualCommand"
                                     val process = Runtime.getRuntime().exec(buildSuExecCommand(fullCmd))
-
-                                    val stdoutReader = BufferedReader(InputStreamReader(process.inputStream))
-                                    val stdout = StringBuilder()
-                                    var line: String?
-                                    while (stdoutReader.readLine().also { line = it } != null) {
-                                        stdout.append(line).append("\n")
-                                    }
-
-                                    val stderrReader = BufferedReader(InputStreamReader(process.errorStream))
-                                    val stderr = StringBuilder()
-                                    while (stderrReader.readLine().also { line = it } != null) {
-                                        stderr.append(line).append("\n")
-                                    }
-
-                                    val exitCode = process.waitFor()
-
-                                    val stdoutStr = stdout.toString().trimEnd()
-                                    val stderrStr = stderr.toString().trimEnd()
-
-                                    AppLogger.d(TAG, "shell launcher命令(exec)执行完成，退出码: $exitCode")
-                                    if (stdoutStr.isNotEmpty()) {
-                                        AppLogger.v(TAG, "标准输出: $stdoutStr")
-                                    }
-                                    if (stderrStr.isNotEmpty()) {
-                                        AppLogger.v(TAG, "标准错误: $stderrStr")
-                                    }
-
-                                    ShellExecutor.CommandResult(
-                                        exitCode == 0,
-                                        stdoutStr,
-                                        stderrStr,
-                                        exitCode
-                                    )
+                                    val result = executeSuProcess(process)
+                                    AppLogger.d(TAG, "shell launcher命令(exec)执行完成，退出码: ${result.exitCode}")
+                                    result
                                 } else {
                                     val shellCommand = "$launcherPath $actualCommand"
                                     val shellResult = Shell.cmd(shellCommand).exec()
